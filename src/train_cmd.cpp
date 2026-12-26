@@ -14527,6 +14527,7 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 		 * which can be a follower if its predecessor is beyond the end. */
 		if (gp.old_tile == gp.new_tile && (next_part != nullptr || _underground_reservations.Claims().empty()) &&
 				!(v->track & (TRACK_BIT_DEPOT | TRACK_BIT_WORMHOLE)) && !v->vehstatus.Test(VehState::Hidden) &&
+				!v->flags.Test(VehicleRailFlag::OnBuriedTrack) &&
 				v->hash_tile_current == v->tile && !v->IsVirtualOrCarried()) {
 			const Train *ahead = v->GetMovingPrev();
 			if (ahead != nullptr && (IsPlainRailTile(v->tile) || IsLevelCrossingTile(v->tile) ||
@@ -14550,22 +14551,23 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 		bool rebuild_surface_lookahead = false;
 		RailType underground_exit_railtype = INVALID_RAILTYPE;
 		TileIndex buried_anchor = INVALID_TILE;
+		bool buried_anchor_hidden = false;
 		/* A surface signal can reject the movement after the mouth was selected. */
 		auto restore_buried_position = scope_guard([&] {
 			if (buried_anchor == INVALID_TILE) return;
 			v->tile = buried_anchor;
 			v->track = old_trackbits;
-			v->vehstatus.Set(VehState::Hidden);
+			if (buried_anchor_hidden) v->vehstatus.Set(VehState::Hidden);
 			v->flags.Set(VehicleRailFlag::OnBuriedTrack);
 			v->UpdateIsDrawn();
 		});
-		const bool inside_layered = IsTrainOnBuriedRail(v);
+		const bool inside_layered = IsTrainOnExtraplanarRail(v);
 		if (inside_layered && !_underground_reservations.Claims().contains(consist->index)) {
 			consist->cur_speed = consist->subspeed = 0;
 			return false;
 		}
-		const bool crossing_portal = !inside_layered && gp.new_tile != gp.old_tile && _unfinished_portals.contains(gp.new_tile) &&
-				GetUndergroundApproach(gp.old_tile, v->GetVehicleTrackdir()) == gp.new_tile;
+		const bool crossing_portal = !inside_layered && gp.new_tile != gp.old_tile && HasExtraplanarPortal(gp.new_tile) &&
+				FindExtraplanarPortalApproach(gp.old_tile, v->GetVehicleTrackdir()) == gp.new_tile;
 		if (crossing_portal && v->IsMovingFront() && CanUseUndergroundEntrance(consist, gp.new_tile) &&
 				!CanAdvanceIntoBuriedEntrance(consist, gp.old_tile, gp.new_tile, v->GetVehicleTrackdir(), true)) {
 			DebugBuriedPortalWait(v, "entry-reservation", gp.new_tile, gp.old_tile, v->GetVehicleTrackdir());
@@ -14622,7 +14624,7 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 						const Direction motion = TrackdirToDirection(entry->direction);
 						v->direction = v->IsDrivingBackwards() ? ReverseDir(motion) : motion;
 						direction_changed |= old_direction != v->direction;
-						v->vehstatus.Set(VehState::Hidden);
+						if (ShouldExtraplanarHideVehicle(entry->tile, entry->entry_level)) v->vehstatus.Set(VehState::Hidden);
 						v->flags.Set(VehicleRailFlag::OnBuriedTrack);
 						v->UpdateIsDrawn();
 						if (v->IsMovingFront()) {
@@ -14728,6 +14730,7 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 							}
 							underground_exit_railtype = v->GetRunningRailType();
 							buried_anchor = v->tile;
+							buried_anchor_hidden = v->vehstatus.Test(VehState::Hidden);
 							gp.old_tile = v->tile = here;
 							rebuild_surface_lookahead = v->IsMovingFront() && consist->UsingRealisticBraking() && consist->lookahead == nullptr;
 							v->track = TrackToTrackBits(TrackdirToTrack(piece->direction));
@@ -14739,7 +14742,7 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 							v->flags.Set(VehicleRailFlag::OnBuriedTrack);
 						}
 					}
-					if (v->vehstatus.Test(VehState::Hidden)) {
+					if (v->flags.Test(VehicleRailFlag::OnBuriedTrack)) {
 						v->x_pos = gp.x;
 						v->y_pos = gp.y;
 						v->UpdatePosition();
