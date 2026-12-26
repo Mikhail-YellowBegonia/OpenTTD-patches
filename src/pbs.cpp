@@ -371,8 +371,8 @@ bool TryClearUnsignalledRailTunnelBridgeReservation(TileIndex tile, const Train 
 		}
 		if (HasBridgeSignal(seg_end) || HasBridgeJunction(seg_end)) {
 			/* Bridge deck nodes are booked trackdir-by-trackdir in the ledger;
-			 * only release the direction belonging to the leaving consist. */
-			const Trackdir td = DiagDirToDiagTrackdir(bridge_dir);
+			 * release the direction exiting toward `tile` (opposite of `bridge_dir`). */
+			const Trackdir td = DiagDirToDiagTrackdir(ReverseDiagDir(bridge_dir));
 			const VehicleID owner = GetBridgeDeckReservationOwner(seg_end);
 			if (owner == VehicleID::Invalid() || (leaving != nullptr && owner == leaving->Primary()->index)) {
 				UnreserveBridgeDeckTrackdirIfOwner(seg_end, td, owner);
@@ -1236,6 +1236,15 @@ struct FindTrainOnTrackInfo {
  * @param tile The tile to search for.
  * @param departing Train whose geometrically separated split partner can be ignored.
  */
+static bool IsPhysicalDeckBridgeHead(TileIndex tile)
+{
+	if (!IsRailBridgeHeadTile(tile)) return false;
+	const TileIndex other = GetOtherBridgeEnd(tile);
+	const TileIndex north = std::min(tile, other);
+	const TileIndex south = std::max(tile, other);
+	return BridgeHasSignals(north, south) || BridgeHasJunctions(north, south);
+}
+
 static void CheckTrainsOnTrack(FindTrainOnTrackInfo &info, TileIndex tile, const Train *departing = nullptr, Track track = INVALID_TRACK)
 {
 	if (track == INVALID_TRACK) track = TrackdirToTrack(info.res.trackdir);
@@ -1250,10 +1259,12 @@ static void CheckTrainsOnTrack(FindTrainOnTrackInfo &info, TileIndex tile, const
 				continue;
 			}
 
-			/* Do not find trains inside signalled bridge/tunnels.
+			/* Do not find trains inside signalled or physical-deck bridge/tunnels.
 			 * Trains on the ramp/entrance itself are found though.
 			 */
-			if (IsTileType(info.res.tile, TileType::TunnelBridge) && IsTunnelBridgeWithSignalSimulation(info.res.tile) && info.res.tile != TileVirtXY(t->x_pos, t->y_pos)) {
+			if (IsTileType(info.res.tile, TileType::TunnelBridge) &&
+					(IsTunnelBridgeWithSignalSimulation(info.res.tile) || IsPhysicalDeckBridgeHead(info.res.tile)) &&
+					info.res.tile != TileVirtXY(t->x_pos, t->y_pos)) {
 				continue;
 			}
 		}
@@ -1376,7 +1387,7 @@ PBSTileInfo FollowTrainReservation(const Train *v, Vehicle **train_on_res, Follo
 				if (ftoti.best != nullptr) *train_on_res = ftoti.best->Primary();
 			}
 		}
-		if (*train_on_res == nullptr && IsTileType(ftoti.res.tile, TileType::TunnelBridge) && IsTrackAcrossTunnelBridge(ftoti.res.tile, TrackdirToTrack(ftoti.res.trackdir)) && !IsTunnelBridgeWithSignalSimulation(ftoti.res.tile)) {
+		if (*train_on_res == nullptr && IsTileType(ftoti.res.tile, TileType::TunnelBridge) && IsTrackAcrossTunnelBridge(ftoti.res.tile, TrackdirToTrack(ftoti.res.trackdir)) && !IsTunnelBridgeWithSignalSimulation(ftoti.res.tile) && !IsPhysicalDeckBridgeHead(ftoti.res.tile)) {
 			/* The target tile is a bridge/tunnel, also check the other end tile. */
 			CheckTrainsOnTrack(ftoti, GetOtherTunnelBridgeEnd(ftoti.res.tile));
 			if (ftoti.best != nullptr) *train_on_res = ftoti.best->Primary();
@@ -1438,6 +1449,7 @@ Train *FindForeignTrainOnReservation(const Train *v)
 					 * Parts still entering or leaving keep ordinary track bits
 					 * and must continue to block the reservation. */
 					if (u->track == TRACK_BIT_DEPOT) continue;
+					if ((u->track & TRACK_BIT_WORMHOLE) && IsPhysicalDeckBridgeHead(tile) && TileVirtXY(u->x_pos, u->y_pos) != tile) continue;
 					if (IsDecoupledPartBehindDeparture(v, u)) continue;
 					if (!OccupiesRequestedTrack(u, tile, TrackdirToTrack(td))) continue;
 					/* The geometric split-part check above is authoritative: even on
@@ -2604,6 +2616,7 @@ bool HasForeignConsistOnTile(const Train *v, TileIndex tile, Track track)
 		if (IsTrainInUndergroundLayer(u)) continue;
 		const Train *up = u->Primary();
 		if (up == mover || up == partner) continue;
+		if ((u->track & TRACK_BIT_WORMHOLE) && IsPhysicalDeckBridgeHead(tile) && TileVirtXY(u->x_pos, u->y_pos) != tile) continue;
 		if (!OccupiesRequestedTrack(u, tile, track)) continue;
 		return true;
 	}
@@ -2945,12 +2958,37 @@ bool IsSafeWaitingPosition(const Train *v, TileIndex tile, Trackdir trackdir, bo
 		if (tgt != nullptr) {
 			const Train *partner = tgt->Primary();
 			bool found = IsRailStationTile(tile) && CouplePlatformStripHasPartner(partner, tile, TrackdirToTrack(trackdir));
+			if (!found && IsBridgeDeckRailTile(tile)) {
+				const Station *bst = GetBridgePlatform(tile);
+				if (bst != nullptr) {
+					const int z = GetBridgeHeight(GetNorthernBridgeEnd(tile)) * static_cast<int>(TILE_HEIGHT);
+					for (const Train *u = partner->First(); u != nullptr; u = u->Next()) {
+						if (u->vehstatus.Test(VehState::Hidden) || u->IsVirtualOrCarried() || !(u->track & TRACK_BIT_WORMHOLE)) continue;
+						const TileIndex ut = TileVirtXY(u->x_pos, u->y_pos);
+						if (GetBridgePlatform(ut) == bst && std::abs(u->z_pos - z) < 2 * static_cast<int>(TILE_HEIGHT)) {
+							found = true;
+							break;
+						}
+					}
+				}
+			}
 			if (!found) {
 				CFollowTrackRail cft(v, v->GetIndirectCompatibleRailTypes());
-				if (cft.Follow(tile, trackdir)) {
-					for (const Train *u : VehiclesOnTile<VehicleType::Train>(cft.new_tile)) {
-						if (IsTrainInUndergroundLayer(u)) continue;
-						if (u->Primary() == partner && (!IsDiagonalRailStationTile(cft.new_tile) || (u->track & TrackdirBitsToTrackBits(cft.new_td_bits)) != 0)) found = true;
+				if (cft.Follow(tile, trackdir, IsBridgeDeckRailTile(tile))) {
+					if (cft.is_bridge_junction) {
+						const int z = GetBridgeHeight(GetNorthernBridgeEnd(cft.new_tile)) * static_cast<int>(TILE_HEIGHT);
+						for (const Train *u = partner->First(); u != nullptr; u = u->Next()) {
+							if (u->vehstatus.Test(VehState::Hidden) || u->IsVirtualOrCarried() || !(u->track & TRACK_BIT_WORMHOLE)) continue;
+							if (TileVirtXY(u->x_pos, u->y_pos) == cft.new_tile && std::abs(u->z_pos - z) < 2 * static_cast<int>(TILE_HEIGHT)) {
+								found = true;
+								break;
+							}
+						}
+					} else {
+						for (const Train *u : VehiclesOnTile<VehicleType::Train>(cft.new_tile)) {
+							if (IsTrainInUndergroundLayer(u)) continue;
+							if (u->Primary() == partner && (!IsDiagonalRailStationTile(cft.new_tile) || (u->track & TrackdirBitsToTrackBits(cft.new_td_bits)) != 0)) found = true;
+						}
 					}
 				}
 			}
@@ -3196,11 +3234,18 @@ bool IsWaitingPositionFree(const Train *v, TileIndex tile, Trackdir trackdir, bo
 			}
 			return false;
 		}();
+		const Train *couple_partner = (v != nullptr && v->Primary() != nullptr && v->Primary()->current_order.IsType(OT_GOTO_COUPLE) && GetBridgePlatform(tile) != nullptr)
+				? [&]() -> const Train * {
+					const Train *tgt = Train::GetIfValid(v->Primary()->couple_target);
+					return tgt != nullptr ? tgt->Primary() : nullptr;
+				}()
+				: nullptr;
 		if (!occupied_by_self) {
 			const int z = GetBridgeHeight(GetNorthernBridgeEnd(tile)) * static_cast<int>(TILE_HEIGHT);
 			for (const Train *u : Train::Iterate()) {
 				if (u->vehstatus.Test(VehState::Hidden) || u->IsVirtualOrCarried() || !(u->track & TRACK_BIT_WORMHOLE)) continue;
 				if (v != nullptr && u->Primary() == v->Primary()) continue;
+				if (couple_partner != nullptr && u->Primary() == couple_partner) continue;
 				if (TileVirtXY(u->x_pos, u->y_pos) == tile && std::abs(u->z_pos - z) < 2 * static_cast<int>(TILE_HEIGHT)) return false;
 			}
 		}
@@ -3212,7 +3257,12 @@ bool IsWaitingPositionFree(const Train *v, TileIndex tile, Trackdir trackdir, bo
 				reserved &= ~TrackToTrackBits(track);
 			}
 		}
-		if (TrackOverlapsTracks(reserved, track)) return false;
+		if (TrackOverlapsTracks(reserved, track)) {
+			if (couple_partner != nullptr && GetBridgeDeckReservationOwner(tile) == couple_partner->index) {
+				return true;
+			}
+			return false;
+		}
 		CFollowTrackRail ft(v);
 		if (FollowWaitingPosition(ft, tile, trackdir) && ft.new_td_bits != TRACKDIR_BIT_NONE) {
 			if (HasReservedTracks(ft.new_tile, TrackdirBitsToTrackBits(ft.new_td_bits))) {

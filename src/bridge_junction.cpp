@@ -133,11 +133,13 @@ TileIndex GetBridgeRailSegmentEnd(TileIndex from, DiagDirection dir)
 	return INVALID_TILE;
 }
 
-bool HasTrainOnBridgeTile(TileIndex tile, uint8_t height)
+bool HasTrainOnBridgeTile(TileIndex tile, uint8_t height, const Train *ignore)
 {
 	const int z = static_cast<int>(height) * static_cast<int>(TILE_HEIGHT);
+	const Train *ignore_primary = ignore != nullptr ? ignore->Primary() : nullptr;
 	for (const Train *t : Train::Iterate()) {
 		if (t->vehstatus.Test(VehState::Hidden) || t->IsVirtualOrCarried()) continue;
+		if (ignore_primary != nullptr && t->Primary() == ignore_primary) continue;
 		if (!(t->track & TRACK_BIT_WORMHOLE)) continue;
 		if (TileVirtXY(t->x_pos, t->y_pos) == tile && std::abs(t->z_pos - z) < static_cast<int>(TILE_HEIGHT)) {
 			return true;

@@ -6823,6 +6823,11 @@ void FreeTrainTrackReservation(Train *consist, TileIndex origin, Trackdir orig_t
 		consist->lookahead.reset();
 		return;
 	}
+	/* A full cancellation must not leave any deck ledger bits owned by this consist
+	 * behind (reversals, route changes, decouples, vehicle deletion), even on early return. */
+	auto deck_cleanup = scope_guard([&] {
+		if (full_cancel) ReleaseBridgeDeckReservationsForOwner(consist->index);
+	});
 	const Train *moving_front = consist->GetMovingFront();
 	bool releasing_buried_exit = false;
 	if (origin == INVALID_TILE) {
@@ -7058,9 +7063,6 @@ void FreeTrainTrackReservation(Train *consist, TileIndex origin, Trackdir orig_t
 
 		free_tile = true;
 	}
-	/* A full cancellation must not leave any deck ledger bits owned by this consist
-	 * behind (reversals, route changes, decouples, vehicle deletion). */
-	if (full_cancel) ReleaseBridgeDeckReservationsForOwner(consist->index);
 }
 
 static Train *GetValidCoupleClaimant(const Train *carrier);
@@ -7425,9 +7427,7 @@ static PBSTileInfo ExtendTrainReservation(const Train *v, const PBSTileInfo &ori
 			 * This failure would cause a bogus call to TryReserveSafePath which might reserve
 			 * a wrong path not leading to our next destination. */
 			const bool has_res = ft.is_bridge_junction
-					? (HasBridgeSignal(ft.new_tile)
-							? IsBridgeSignalSegmentReserved(ft.new_tile, ReverseDiagDir(ft.exitdir))
-							: (GetBridgeJunctionReservedTrackBits(ft.new_tile) & TrackdirBitsToTrackBits(ft.new_td_bits)) != TRACK_BIT_NONE)
+					? (GetBridgeDeckReservedTrackBits(ft.new_tile) & TrackdirBitsToTrackBits(ft.new_td_bits)) != TRACK_BIT_NONE
 					: HasReservedTracks(ft.new_tile, TrackdirBitsToTrackBits(ft.new_td_bits));
 			if (has_res) {
 				if (ft.is_bridge_junction || !IsCouplePartnerTile(v, ft.new_tile, FindFirstTrack(TrackdirBitsToTrackBits(ft.new_td_bits)))) {
@@ -7940,6 +7940,9 @@ static bool LookaheadWithinCurrentTunnelBridge(const Train *t)
 
 static bool HasLongReservePbsSignalOnTrackdir(Train *consist, TileIndex tile, Trackdir trackdir, bool default_value, uint16_t lookahead_state_flags)
 {
+	if (IsBridgeDeckRailTile(tile) && HasBridgeSignalOnTrackdir(tile, trackdir)) {
+		return default_value;
+	}
 	if (HasPbsSignalOnTrackdir(tile, trackdir)) {
 		if (IsNoEntrySignal(tile, TrackdirToTrack(trackdir))) return false;
 		if (IsRestrictedSignal(tile)) {
@@ -7986,7 +7989,7 @@ static TileIndex CheckLongReservePbsTunnelBridgeOnTrackdir(Train *v, TileIndex t
 
 bool _long_reserve_disabled = false;
 
-static void TryLongReserveChooseTrainTrack(Train *v, TileIndex tile, Trackdir td, bool force_res, ChooseTrainTrackLookAheadState lookahead_state)
+static void TryLongReserveChooseTrainTrack(Train *v, TileIndex tile, Trackdir td, bool force_res, ChooseTrainTrackLookAheadState lookahead_state, bool on_bridge_deck = false)
 {
 	if (_long_reserve_disabled) return;
 
@@ -8118,7 +8121,7 @@ static void TryLongReserveChooseTrainTrack(Train *v, TileIndex tile, Trackdir td
 	}
 
 	CFollowTrackRail ft(v);
-	if (ft.Follow(tile, td) && HasLongReservePbsSignalOnTrackdir(v, ft.new_tile, FindFirstTrackdir(ft.new_td_bits), !long_enough, lookahead_state.flags)) {
+	if (ft.Follow(tile, td, on_bridge_deck) && HasLongReservePbsSignalOnTrackdir(v, ft.new_tile, FindFirstTrackdir(ft.new_td_bits), !long_enough, lookahead_state.flags)) {
 		/* We reserved up to a LR signal, reserve past it as well. recursion */
 		ChooseTrainTrack(v, ft.new_tile, ft.exitdir, TrackdirBitsToTrackBits(ft.new_td_bits), CTTF_NO_LOOKAHEAD_VALIDATE | (force_res ? CTTF_FORCE_RES : CTTF_NONE), lookahead_state);
 	}
@@ -8148,9 +8151,9 @@ static void TryLongReserveChooseTrainTrackFromReservationEnd(Train *v, bool no_r
 		orders.AdvanceOrdersFromLookahead(lookahead_state);
 
 		/* Note that this must be called before the VehicleOrderSaver destructor, above */
-		TryLongReserveChooseTrainTrack(v, origin.tile, origin.trackdir, true, lookahead_state);
+		TryLongReserveChooseTrainTrack(v, origin.tile, origin.trackdir, true, lookahead_state, origin.on_bridge_deck);
 	} else {
-		TryLongReserveChooseTrainTrack(v, origin.tile, origin.trackdir, true, lookahead_state);
+		TryLongReserveChooseTrainTrack(v, origin.tile, origin.trackdir, true, lookahead_state, origin.on_bridge_deck);
 	}
 	if (buried_exit && (!v->lookahead || v->lookahead->reservation_end_tile != origin.tile)) MarkBuriedExitSignalsDirty(v->index);
 }
@@ -8221,7 +8224,10 @@ static ChooseTrainTrackResult ChooseTrainTrackImpl(Train *consist, const TileInd
 	if (KillFirstBit(tracks) == TRACK_BIT_NONE) {
 		Track track = FindFirstTrack(tracks);
 		/* We need to check for signals only here, as a junction tile can't have signals. */
-		if (track != INVALID_TRACK && HasPbsSignalOnTrackdir(tile, TrackEnterdirToTrackdir(track, enterdir)) && !IsNoEntrySignal(tile, track)) {
+		if (track != INVALID_TRACK && IsBridgeDeckRailTile(tile) && HasBridgeSignalOnTrackdir(tile, TrackEnterdirToTrackdir(track, enterdir))) {
+			consist->flags.Reset(VehicleRailFlag::WaitingRestriction);
+			do_track_reservation = true;
+		} else if (track != INVALID_TRACK && HasPbsSignalOnTrackdir(tile, TrackEnterdirToTrackdir(track, enterdir)) && !IsNoEntrySignal(tile, track)) {
 			if (IsRestrictedSignal(tile) && consist->force_proceed != TFP_SIGNAL) {
 				const TraceRestrictProgram *prog = GetExistingTraceRestrictProgram(tile, track);
 				if (prog != nullptr && prog->actions_used_flags & (TRPAUF_WAIT_AT_PBS | TRPAUF_SLOT_ACQUIRE | TRPAUF_TRAIN_NOT_STUCK | TRPAUF_REVERSE_AT)) {
@@ -8346,7 +8352,7 @@ static ChooseTrainTrackResult ChooseTrainTrackImpl(Train *consist, const TileInd
 			bool long_reserve = (CheckLongReservePbsTunnelBridgeOnTrackdir(consist, res_dest.tile, res_dest.trackdir) != INVALID_TILE);
 			if (!long_reserve) {
 				CFollowTrackRail ft(consist);
-				if (ft.Follow(res_dest.tile, res_dest.trackdir)) {
+				if (ft.Follow(res_dest.tile, res_dest.trackdir, res_dest.on_bridge_deck)) {
 					Trackdir  new_td = FindFirstTrackdir(ft.new_td_bits);
 					long_reserve = HasLongReservePbsSignalOnTrackdir(consist, ft.new_tile, new_td, _settings_game.vehicle.train_braking_model == TBM_REALISTIC, lookahead_state.flags);
 				}
@@ -8578,7 +8584,7 @@ static ChooseTrainTrackResult ChooseTrainTrackImpl(Train *consist, const TileInd
 			if (consist->current_order.IsType(OT_GOTO_COUPLE)) orders.AdvanceOrdersFromLookahead(lookahead_state);
 			if (consist->lookahead != nullptr) lookahead_state.order_items_start = (uint)consist->lookahead->items.size();
 		}
-		TryLongReserveChooseTrainTrack(consist, res_dest.tile, res_dest.trackdir, (flags & CTTF_FORCE_RES), lookahead_state);
+		TryLongReserveChooseTrainTrack(consist, res_dest.tile, res_dest.trackdir, (flags & CTTF_FORCE_RES), lookahead_state, res_dest.on_bridge_deck);
 	}
 
 	if (!HasBit(lookahead_state.flags, CTTLASF_NO_RES_VEH_TILE)) {
@@ -11665,6 +11671,9 @@ static bool TryTrainCouple(Train *v, Train *u, const std::function<bool()> &comm
 
 	TrialConsistGuard trial_guard;
 
+	const VehicleID src_primary_id = v->Primary() != nullptr ? v->Primary()->index : v->index;
+	const VehicleID dst_primary_id = u->Primary() != nullptr ? u->Primary()->index : u->index;
+
 	MakeTrainBackup(original_src, v);
 	MakeTrainBackup(original_dst, u);
 	trial_guard.SnapshotChain(original_src);
@@ -11706,6 +11715,11 @@ static bool TryTrainCouple(Train *v, Train *u, const std::function<bool()> &comm
 
 	/* This caller intentionally keeps the successful merge. */
 	trial_guard.restore_structure = false;
+	/* Coupling merges two consists into one primary; clear any bridge deck
+	 * ledger entries owned by either pre-couple primary so no ghost reservation
+	 * survives under the absorbed consist's old VehicleID. */
+	ReleaseBridgeDeckReservationsForOwner(src_primary_id);
+	ReleaseBridgeDeckReservationsForOwner(dst_primary_id);
 	/* Coupling removes a train front; invalidate the tick caches or the merged chain will be ticked twice. */
 	InvalidateVehicleTickCaches();
 	return true;
@@ -14751,24 +14765,50 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 		/* Release the last wagon's booking on a bridge deck middle tile. Mirrors
 		 * ClearPathReservation on ground: the trackdir stays reserved until the
 		 * tail actually leaves the tile, and only our own owner bits are cleared. */
-		auto release_bridge_deck_tail = [&](TileIndex t) {
+		auto release_bridge_deck_tail = [&](TileIndex t, TileIndex next_tile = INVALID_TILE) {
 			if (v->GetMovingNext() != nullptr || !IsBridgeDeckRailTile(t)) return;
-			const uint8_t dirs = GetBridgeDeckReservedDirs(t);
-			const Direction moving_dir = v->GetMovingDirection();
-			DiagDirection best = DiagDirection::Invalid;
-			int best_dist = 9;
-			for (DiagDirection d : {DiagDirection::NE, DiagDirection::SE, DiagDirection::SW, DiagDirection::NW}) {
-				if (!HasBit(dirs, to_underlying(d))) continue;
-				const Trackdir cand = DiagDirToDiagTrackdir(d);
-				if ((GetBridgeDeckTrackBits(t) & TrackToTrackBits(TrackdirToTrack(cand))) == TRACK_BIT_NONE) continue;
-				const int diff = to_underlying(DirDifference(moving_dir, TrackdirToDirection(cand)));
-				const int dist = std::min(diff, 8 - diff);
-				if (dist < best_dist) {
-					best_dist = dist;
-					best = d;
+			auto release_one = [&](TileIndex tile) {
+				const TrackBits res_tracks = GetBridgeDeckReservedTrackBits(tile);
+				const uint8_t dirs = GetBridgeDeckReservedDirs(tile);
+				if (res_tracks == TRACK_BIT_NONE) return;
+				const Direction moving_dir = v->GetMovingDirection();
+				Trackdir best_td = INVALID_TRACKDIR;
+				int best_dist = 9;
+				for (Track tr : SetTrackBitIterator(res_tracks)) {
+					for (Trackdir cand : {TrackToTrackdir(tr), ReverseTrackdir(TrackToTrackdir(tr))}) {
+						if (!HasBit(dirs, to_underlying(TrackdirToExitdir(cand)))) continue;
+						const int diff = to_underlying(DirDifference(moving_dir, TrackdirToDirection(cand)));
+						const int dist = std::min(diff, 8 - diff);
+						if (dist < best_dist) {
+							best_dist = dist;
+							best_td = cand;
+						}
+					}
+				}
+				if (best_td != INVALID_TRACKDIR) {
+					UnreserveBridgeDeckTrackdirIfOwner(tile, best_td, consist->index);
+				} else if (GetBridgeDeckReservationOwner(tile) == consist->index) {
+					/* Fallback when reversing off a platform: clear any remaining trackdirs owned by this consist. */
+					for (Track tr : SetTrackBitIterator(res_tracks)) {
+						UnreserveBridgeDeckTrackdirIfOwner(tile, TrackToTrackdir(tr), consist->index);
+						UnreserveBridgeDeckTrackdirIfOwner(tile, ReverseTrackdir(TrackToTrackdir(tr)), consist->index);
+					}
+				}
+			};
+			release_one(t);
+			/* When the tail leaves a bridge platform strip completely, also clear any
+			 * unused back tiles of that strip reserved by this consist (e.g. after a
+			 * mid-platform stop and reversal), matching ground platform release. */
+			if (const Station *st = GetBridgePlatform(t); st != nullptr && GetBridgePlatform(next_tile) != st) {
+				const TileIndex north = GetNorthernBridgeEnd(t);
+				const TileIndexDiff step = TileOffsByDiagDir(GetTunnelBridgeDirection(north));
+				for (TileIndex p = t - step; IsValidTile(p) && GetBridgePlatform(p) == st; p -= step) {
+					if (GetBridgeDeckReservationOwner(p) == consist->index) release_one(p);
+				}
+				for (TileIndex p = t + step; IsValidTile(p) && GetBridgePlatform(p) == st; p += step) {
+					if (GetBridgeDeckReservationOwner(p) == consist->index) release_one(p);
 				}
 			}
-			if (best != DiagDirection::Invalid) UnreserveBridgeDeckTrackdirIfOwner(t, DiagDirToDiagTrackdir(best), consist->index);
 		};
 		if (v->track == TRACK_BIT_WORMHOLE && !_bridge_junctions.empty() && IsBridgeTile(v->tile)) {
 			const TileIndex cur_tile = TileVirtXY(v->x_pos, v->y_pos);
@@ -14821,7 +14861,7 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 					gp.new_tile = TileVirtXY(gp.x, gp.y);
 					/* When leaving a junction along the bridge axis, snap direction back to the axial
 					 * bridge direction so vanilla wormhole movement stays on the deck instead of flying off. */
-					const bool exiting_axial = (gp.new_tile != cur_tile && DiagDirToAxis(exitdir) == j->axis);
+					const bool exiting_axial = (gp.new_tile != cur_tile && DiagDirToAxis(exitdir) == j->axis && !HasBridgeJunction(gp.new_tile));
 					const Direction new_dir = exiting_axial ? DiagDirToDir(exitdir) : TrackdirToDirection(td);
 					v->direction = v->IsDrivingBackwards() ? ReverseDir(new_dir) : new_dir;
 					direction_changed |= old_direction != v->direction;
@@ -14833,7 +14873,7 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 							v->tile = gp.new_tile;
 						}
 						if (v->GetMovingNext() == nullptr) {
-							release_bridge_deck_tail(cur_tile);
+							release_bridge_deck_tail(cur_tile, gp.new_tile);
 							/* Also release the entry bridge ramp's reservation if the tail just left
 							 * the axial sub-segment entering this junction (e.g. when crossing to a parallel bridge). */
 							const DiagDirection enter_edge = TrackdirToExitdir(ReverseTrackdir(td));
@@ -14849,7 +14889,7 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 				}
 			}
 		}
-		if (v->track == TRACK_BIT_WORMHOLE && !_bridge_signals.empty() && IsBridgeTile(v->tile)) {
+		if (v->track == TRACK_BIT_WORMHOLE && (!_bridge_signals.empty() || !_bridge_deck_rail.empty()) && IsBridgeTile(v->tile)) {
 			const TileIndex cur_tile = TileVirtXY(v->x_pos, v->y_pos);
 			if (gp.new_tile != cur_tile) {
 				auto reverse_bridge_train = [&] {
@@ -14870,7 +14910,7 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 					return false;
 				};
 				auto release_bridge_tail = [&] {
-					release_bridge_deck_tail(cur_tile);
+					release_bridge_deck_tail(cur_tile, gp.new_tile);
 					if (v->GetMovingNext() == nullptr) {
 						const DiagDirection exit_dir = DiagdirBetweenTiles(cur_tile, gp.new_tile);
 						if (IsValidDiagDirection(exit_dir)) {
@@ -14897,11 +14937,15 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 							return reverse_bridge_train();
 						}
 						if (HasBridgeSignalOnTrackdir(gp.new_tile, td)) {
-							if (GetBridgeSignalStateByTrackdir(gp.new_tile, td) != SignalState::Green && consist->force_proceed == TFP_NONE) {
+							const bool already_owned = GetBridgeDeckReservationOwner(gp.new_tile) == consist->index &&
+									HasBit(GetBridgeDeckReservedDirs(gp.new_tile), to_underlying(enter_dir));
+							if (!already_owned && GetBridgeSignalStateByTrackdir(gp.new_tile, td) != SignalState::Green && consist->force_proceed == TFP_NONE) {
 								/* Ground PBS parity: try to reserve ahead; only the lamp state
-								 * decides whether we pass, and red never marks the train Stuck. */
+								 * or our own booked reservation decides whether we pass. */
 								TryPathReserve(consist, false, false);
-								if (GetBridgeSignalStateByTrackdir(gp.new_tile, td) != SignalState::Green) {
+								const bool now_owned = GetBridgeDeckReservationOwner(gp.new_tile) == consist->index &&
+										HasBit(GetBridgeDeckReservedDirs(gp.new_tile), to_underlying(enter_dir));
+								if (!now_owned && GetBridgeSignalStateByTrackdir(gp.new_tile, td) != SignalState::Green) {
 									consist->cur_speed = 0;
 									consist->subspeed = 0;
 									consist->progress = 255;
@@ -16935,12 +16979,22 @@ static bool TrainLocoHandler(Train *consist, bool mode, bool &depot_departure_ti
 				IsBridgeTile(front->tile) && !IsTunnelBridgeWithSignalSimulation(front->tile) &&
 				IsPlainRailTile(ahead->reservation_end_tile) && HasAcrossTunnelBridgeReservation(front->tile) &&
 				HasAcrossTunnelBridgeReservation(GetOtherTunnelBridgeEnd(front->tile));
+		const bool on_bridge_deck = ahead != nullptr && front->track == TRACK_BIT_WORMHOLE &&
+				IsRailBridgeHeadTile(front->tile) && !IsTunnelBridgeWithSignalSimulation(front->tile) &&
+				(ahead->flags.Test(TrainReservationLookAheadFlag::BridgeDeckEnd) || IsBridgeDeckRailTile(TileVirtXY(front->x_pos, front->y_pos)));
 		if (consist->UsingRealisticBraking() && consist->cur_speed > 0 && ahead != nullptr &&
 				!ahead->flags.Test(TrainReservationLookAheadFlag::DepotEnd) &&
 				!front->vehstatus.Test(VehState::Hidden) &&
-				((ahead->next_extend_position <= ahead->current_position && (!(front->track & TRACK_BIT_WORMHOLE) || beyond_bridge)) ||
+				((ahead->next_extend_position <= ahead->current_position && (!(front->track & TRACK_BIT_WORMHOLE) || beyond_bridge || on_bridge_deck)) ||
 						ShouldRetryStructureExit(consist, front, *ahead)) &&
 				!HasReservationBrakingRoom(consist, ReservationRetryMargin(consist))) {
+			TryLongReserveChooseTrainTrackFromReservationEnd(consist, true);
+		} else if (consist->UsingRealisticBraking() && consist->cur_speed == 0 && ahead != nullptr &&
+				!ahead->flags.Test(TrainReservationLookAheadFlag::DepotEnd) &&
+				!front->vehstatus.Test(VehState::Hidden) &&
+				front->track == TRACK_BIT_WORMHOLE && IsRailBridgeHeadTile(front->tile) &&
+				!IsTunnelBridgeWithSignalSimulation(front->tile) &&
+				ahead->reservation_end_position <= ahead->current_position + static_cast<int>(TILE_SIZE)) {
 			TryLongReserveChooseTrainTrackFromReservationEnd(consist, true);
 		}
 	}

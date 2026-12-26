@@ -74,8 +74,8 @@ TrackBits GetBridgeJunctionSideTrackBits(const BridgeJunction &j, DiagDirection 
  */
 TileIndex GetBridgeRailSegmentEnd(TileIndex from, DiagDirection dir);
 
-/** True if no visible train occupies `tile` at bridge elevation `height`. */
-bool HasTrainOnBridgeTile(TileIndex tile, uint8_t height);
+/** True if any visible train (other than `ignore`'s consist) occupies `tile` at bridge elevation `height`. */
+bool HasTrainOnBridgeTile(TileIndex tile, uint8_t height, const Train *ignore = nullptr);
 /** True if no visible train occupies any interior tile strictly between `a` and `b`. */
 bool IsBridgeRailSegmentFree(TileIndex a, TileIndex b);
 /** True if any bridge junction exists strictly between `ramp_n` and `ramp_s` (inclusive of middle tiles). */

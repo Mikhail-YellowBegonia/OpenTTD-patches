@@ -109,9 +109,21 @@ bool TryReserveBridgeDeckTrackdir(const Train *v, TileIndex tile, Trackdir td)
 	}
 
 	const VehicleID owner = v != nullptr ? (v->Primary() != nullptr ? v->Primary()->index : v->index) : VehicleID::Invalid();
+	const VehicleID couple_partner = (v != nullptr && v->Primary() != nullptr && v->Primary()->current_order.IsType(OT_GOTO_COUPLE) && GetBridgePlatform(tile) != nullptr)
+			? [&]() {
+				const Train *tgt = Train::GetIfValid(v->Primary()->couple_target);
+				return tgt != nullptr && tgt->Primary() != nullptr ? tgt->Primary()->index : VehicleID::Invalid();
+			}()
+			: VehicleID::Invalid();
 	const uint8_t dir_mask = static_cast<uint8_t>(1u << to_underlying(TrackdirToExitdir(td)));
 	auto it = _bridge_deck_rail.find(tile);
 	if (it != _bridge_deck_rail.end()) {
+		if (couple_partner != VehicleID::Invalid() && it->second.owner == couple_partner &&
+				(it->second.reserved & bits) != TRACK_BIT_NONE) {
+			/* Goto-couple train may share its claimed partner's bridge platform reservation,
+			 * mirroring ReserveRailStationPlatform() on ground stations. */
+			return true;
+		}
 		const TrackBits next = it->second.reserved | bits;
 		if (TracksOverlap(next)) {
 			return false;
@@ -139,7 +151,7 @@ bool TryReserveBridgeDeckTrackdir(const Train *v, TileIndex tile, Trackdir td)
 	it->second.reserved_dirs |= dir_mask;
 	if (owner != VehicleID::Invalid() || it->second.owner == VehicleID::Invalid()) it->second.owner = owner;
 	SyncBridgeDeckNodeMirrors(tile);
-	if (const auto *s = GetBridgeSignalConst(tile); s != nullptr) {
+	if (HasBridgeSignalOnTrackdir(tile, td)) {
 		SetBridgeSignalStateByTrackdir(tile, td, SignalState::Green);
 	}
 	RefreshDeckTile(tile);
@@ -171,7 +183,7 @@ void UnreserveBridgeDeckTrackdirIfOwner(TileIndex tile, Trackdir td, VehicleID o
 {
 	const auto it = _bridge_deck_rail.find(tile);
 	if (it == _bridge_deck_rail.end()) return;
-	if (owner != VehicleID::Invalid() && it->second.owner != owner) return;
+	if (owner != VehicleID::Invalid() && it->second.owner != VehicleID::Invalid() && it->second.owner != owner) return;
 	UnreserveBridgeDeckTrackdir(tile, td);
 }
 

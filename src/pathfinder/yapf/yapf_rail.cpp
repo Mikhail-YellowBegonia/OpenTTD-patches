@@ -443,6 +443,7 @@ public:
 			target->tile = this->res_dest_tile;
 			target->trackdir = this->res_dest_td;
 			target->okay = false;
+			target->on_bridge_deck = this->res_dest_node != nullptr && this->res_dest_node->flags_u.flags_s.on_bridge_junction;
 		}
 
 		/* Acquire the buried pieces as part of the same transaction as the

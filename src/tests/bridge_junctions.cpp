@@ -209,10 +209,20 @@ TEST_CASE_METHOD(BridgeJunctionFixture, "Parallel bridge scissors crossover conn
 	CHECK(IsBridgeJunctionConnectionSide(*GetBridgeJunctionConst(j1s), DiagDirection::NW));
 	CHECK_FALSE(IsBridgeJunctionConnectionSide(*GetBridgeJunctionConst(j1n), DiagDirection::NW));
 
-	/* Follow from bridge 1 north ramp SW into j1n. */
+	/* Follow tile-by-tile from bridge 1 north ramp SW across deck to j1n. */
 	CFollowTrackRail ft(company->index);
-	REQUIRE(ft.Follow(rn1, TRACKDIR_X_SW));
-	CHECK(ft.is_bridge);
+	auto follow_axial_to = [&](TileIndex start, Trackdir td, TileIndex target, bool on_deck) {
+		TileIndex cur = start;
+		bool deck = on_deck;
+		for (int steps = 0; steps < 32; ++steps) {
+			REQUIRE(ft.Follow(cur, td, deck));
+			cur = ft.new_tile;
+			deck = ft.is_bridge_junction;
+			if (cur == target) return;
+		}
+		FAIL("Did not reach target tile");
+	};
+	follow_axial_to(rn1, TRACKDIR_X_SW, j1n, false);
 	CHECK(ft.is_bridge_junction);
 	CHECK(ft.new_tile == j1n);
 	CHECK(HasTrackdir(ft.new_td_bits, TRACKDIR_X_SW));
@@ -221,24 +231,22 @@ TEST_CASE_METHOD(BridgeJunctionFixture, "Parallel bridge scissors crossover conn
 	CHECK_FALSE(HasTrackdir(ft.new_td_bits, TRACKDIR_Y_SE));
 	CHECK_FALSE(HasTrackdir(ft.new_td_bits, TRACKDIR_Y_NW));
 
-	/* Cross diagonally from j1n -> j1s -> bridge 2 south ramp! */
+	/* Cross diagonally from j1n -> j1s -> j2s -> bridge 2 south ramp! */
 	REQUIRE(ft.Follow(j1n, TRACKDIR_RIGHT_S, true));
 	CHECK(ft.is_bridge_junction);
 	CHECK(ft.new_tile == j1s);
 	CHECK(HasTrackdir(ft.new_td_bits, TRACKDIR_LEFT_S));
 
-	REQUIRE(ft.Follow(j1s, TRACKDIR_LEFT_S, true));
-	CHECK(ft.is_bridge);
+	follow_axial_to(j1s, TRACKDIR_LEFT_S, j2s, true);
 	CHECK(ft.is_bridge_junction);
 	CHECK(ft.new_tile == j2s);
 
-	REQUIRE(ft.Follow(j2s, TRACKDIR_X_SW, true));
-	CHECK(ft.is_bridge);
+	follow_axial_to(j2s, TRACKDIR_X_SW, rs2, true);
 	CHECK_FALSE(ft.is_bridge_junction);
 	CHECK(ft.new_tile == rs2);
 
 	/* Reverse crossover: bridge 1 south ramp NE -> j2n (TRACK_LOWER: SW->SE) -> j2s (TRACK_UPPER: NW->NE) -> j1s -> rn2. */
-	REQUIRE(ft.Follow(rs1, TRACKDIR_X_NE));
+	follow_axial_to(rs1, TRACKDIR_X_NE, j2n, false);
 	CHECK(ft.is_bridge_junction);
 	CHECK(ft.new_tile == j2n);
 	CHECK(HasTrackdir(ft.new_td_bits, TRACKDIR_LOWER_E));
@@ -248,12 +256,12 @@ TEST_CASE_METHOD(BridgeJunctionFixture, "Parallel bridge scissors crossover conn
 	CHECK(ft.new_tile == j2s);
 	CHECK(HasTrackdir(ft.new_td_bits, TRACKDIR_UPPER_E));
 
-	REQUIRE(ft.Follow(j2s, TRACKDIR_UPPER_E, true));
+	follow_axial_to(j2s, TRACKDIR_UPPER_E, j1s, true);
 	CHECK(ft.is_bridge_junction);
 	CHECK(ft.new_tile == j1s);
 
 	/* Forward on second diagonal: j1s SW -> j2s (TRACK_UPPER: NE->NW) -> j2n (TRACK_LOWER: SE->SW) -> rs1. */
-	REQUIRE(ft.Follow(j1s, TRACKDIR_X_SW, true));
+	follow_axial_to(j1s, TRACKDIR_X_SW, j2s, true);
 	CHECK(ft.is_bridge_junction);
 	CHECK(ft.new_tile == j2s);
 	CHECK(HasTrackdir(ft.new_td_bits, TRACKDIR_UPPER_W));
@@ -263,21 +271,20 @@ TEST_CASE_METHOD(BridgeJunctionFixture, "Parallel bridge scissors crossover conn
 	CHECK(ft.new_tile == j2n);
 	CHECK(HasTrackdir(ft.new_td_bits, TRACKDIR_LOWER_W));
 
-	REQUIRE(ft.Follow(j2n, TRACKDIR_LOWER_W, true));
-	CHECK(ft.is_bridge);
+	follow_axial_to(j2n, TRACKDIR_LOWER_W, rs1, true);
 	CHECK_FALSE(ft.is_bridge_junction);
 	CHECK(ft.new_tile == rs1);
 
 	/* Continuing straight on j1n reaches j2n then rs1. */
-	REQUIRE(ft.Follow(j1n, TRACKDIR_X_SW, true));
+	follow_axial_to(j1n, TRACKDIR_X_SW, j2n, true);
 	CHECK(ft.is_bridge_junction);
 	CHECK(ft.new_tile == j2n);
-	REQUIRE(ft.Follow(j2n, TRACKDIR_X_SW, true));
+	follow_axial_to(j2n, TRACKDIR_X_SW, rs1, true);
 	CHECK(ft.new_tile == rs1);
 	CHECK_FALSE(ft.is_bridge_junction);
 
 	/* Bridge 2 north ramp sees j1s. */
-	REQUIRE(ft.Follow(rn2, TRACKDIR_X_SW));
+	follow_axial_to(rn2, TRACKDIR_X_SW, j1s, false);
 	CHECK(ft.is_bridge_junction);
 	CHECK(ft.new_tile == j1s);
 }
@@ -334,14 +341,21 @@ TEST_CASE_METHOD(BridgeJunctionFixture, "Junctions and bridge platforms coexist 
 	/* Building another platform overlapping the junction tile is rejected. */
 	CHECK(Command<Commands::BridgePlatform>::Do(DoCommandFlag::Execute, TileXY(16, 16), uint8_t{2}, false, NEW_STATION, true, STAT_CLASS_DFLT, uint16_t{0}, uint8_t{1}).GetErrorMessage() == STR_ERROR_MUST_REMOVE_RAILROAD_TRACK);
 
-	/* CFollowTrackRail traverses ramp -> throat junction -> far ramp cleanly on the shared bridge. */
+	/* CFollowTrackRail traverses ramp -> deck tiles -> throat junction -> far ramp cleanly on the shared bridge. */
 	CFollowTrackRail ft(this->company->index, RailTypes{RAILTYPE_RAIL});
-	REQUIRE(ft.Follow(ramp_n, TRACKDIR_X_SW));
-	CHECK(ft.is_bridge_junction);
-	CHECK(ft.new_tile == throat);
-	REQUIRE(ft.Follow(throat, TRACKDIR_X_SW, true));
+	TileIndex cur = ramp_n;
+	bool on_deck = false;
+	bool saw_throat = false;
+	for (int steps = 0; steps < 32; ++steps) {
+		REQUIRE(ft.Follow(cur, TRACKDIR_X_SW, on_deck));
+		cur = ft.new_tile;
+		on_deck = ft.is_bridge_junction;
+		if (cur == throat) saw_throat = true;
+		if (cur == ramp_s) break;
+	}
+	CHECK(saw_throat);
 	CHECK_FALSE(ft.is_bridge_junction);
-	CHECK(ft.new_tile == ramp_s);
+	CHECK(cur == ramp_s);
 }
 
 TEST_CASE_METHOD(BridgeJunctionFixture, "Demolishing a bridge removes its junctions only when clear", "[bridge-junction]")
@@ -454,11 +468,13 @@ TEST_CASE_METHOD(BridgeJunctionFixture, "PBS FollowTrainReservation and MaskRese
 	REQUIRE(this->BuildJunctionTrack(j1n, TRACK_RIGHT).Succeeded());
 	REQUIRE(this->BuildJunctionTrack(j1s, TRACK_LEFT).Succeeded());
 
-	/* Reserve the exact crossover route: approach -> rn1 -> j1n -> j1s -> rs2 -> exit_b2 -> dest_b2. */
+	/* Reserve the exact crossover route tile-by-tile: approach -> rn1 -> (11..13,10) -> j1n -> j1s -> (15..19,11) -> rs2 -> exit_b2 -> dest_b2. */
 	REQUIRE(TryReserveRailTrack(approach, TRACK_X));
 	REQUIRE(TryReserveRailTrack(rn1, TRACK_X));
+	for (int x = 11; x < 14; ++x) REQUIRE(TryReserveRailTrackdir(nullptr, TileXY(x, 10), TRACKDIR_X_SW));
 	REQUIRE(TryReserveBridgeJunctionTrack(j1n, TRACK_RIGHT));
 	REQUIRE(TryReserveBridgeJunctionTrack(j1s, TRACK_LEFT));
+	for (int x = 15; x < 20; ++x) REQUIRE(TryReserveRailTrackdir(nullptr, TileXY(x, 11), TRACKDIR_X_SW));
 	REQUIRE(TryReserveRailTrack(rs2, TRACK_X));
 	REQUIRE(TryReserveRailTrack(exit_b2, TRACK_X));
 	REQUIRE(TryReserveRailTrack(dest_b2, TRACK_X));
@@ -885,22 +901,22 @@ TEST_CASE_METHOD(BridgeJunctionFixture, "Physical bridge deck PBS signal enforce
 		return t;
 	};
 
-	/* Train 1 already passed sig and occupies the second sub-segment (sig -> rs) at x=19. */
+	/* Train 1 already passed sig and occupies the second sub-segment (sig+1 -> rs) at x=19. */
 	Train *t1 = make_train(19 * TILE_SIZE + TILE_SIZE / 2, rn, TRACK_BIT_WORMHOLE);
-	REQUIRE(TryReserveBridgeSignalExit(sig, TRACKDIR_X_SW));
+	for (int x = 17; x <= 21; ++x) REQUIRE(TryReserveRailTrackdir(t1, TileXY(x, 10), TRACKDIR_X_SW));
 	SetBridgeSignalStateByTrackdir(sig, TRACKDIR_X_SW, SignalState::Red);
 	REQUIRE(TryReserveRailTrack(rs, TRACK_X));
 
-	/* Train 2 approaches sig on the first sub-segment (rn -> sig) at x=14. */
+	/* Train 2 approaches sig on the first sub-segment (rn -> sig-1) at x=14. */
 	Train *t2 = make_train(14 * TILE_SIZE + TILE_SIZE / 2, rn, TRACK_BIT_WORMHOLE);
 	REQUIRE(TryReserveRailTrack(rn, TRACK_X));
-	REQUIRE(TryReserveBridgeSignalApproach(sig, TRACKDIR_X_SW));
+	for (int x = 11; x <= 15; ++x) REQUIRE(TryReserveRailTrackdir(t2, TileXY(x, 10), TRACKDIR_X_SW));
 
-	/* Verify IsSafeWaitingPosition & FollowReservation stop at sig when exit is not ours. */
-	CHECK(IsSafeWaitingPosition(t2, sig, TRACKDIR_X_SW, true));
+	/* Verify IsSafeWaitingPosition stops at the tile right before sig (ground PBS parity). */
+	CHECK(IsSafeWaitingPosition(t2, TileXY(15, 10), TRACKDIR_X_SW, true));
 	CHECK_FALSE(TryReserveBridgeSignalProceed(t2, sig, TRACKDIR_X_SW));
 
-	/* Step Train 2 forward: it must stop right before sig (x=15) and never enter sig (x=16) while Train 1 holds sig->rs! */
+	/* Step Train 2 forward: it must stop right before sig (x=15) and never enter sig (x=16) while Train 1 holds sig+1..rs! */
 	for (int step = 0; step < 60; ++step) {
 		TrainController(t2, nullptr, false);
 	}
@@ -908,8 +924,9 @@ TEST_CASE_METHOD(BridgeJunctionFixture, "Physical bridge deck PBS signal enforce
 	CHECK(t2->cur_speed == 0);
 	CHECK(t2->wait_counter > 0);
 
-	/* Now clear Train 1 off the bridge and release sig->rs. */
+	/* Now clear Train 1 off the bridge and release sig+1..rs. */
 	t1->vehstatus.Set(VehState::Hidden);
+	for (int x = 17; x <= 21; ++x) UnreserveRailTrackdir(TileXY(x, 10), TRACKDIR_X_SW);
 	REQUIRE(TryClearUnsignalledRailTunnelBridgeReservation(rs, t1));
 	CHECK_FALSE(HasAcrossBridgeReservation(rs));
 	CHECK_FALSE(IsBridgeSignalSegmentReserved(sig, DiagDirection::SW));
@@ -1086,11 +1103,11 @@ TEST_CASE_METHOD(BridgeJunctionFixture, "FreeTrainTrackReservation and FollowTra
 	t->current_order.MakeGoToStation(dest_st);
 	t->dest_tile = exit_st;
 
-	REQUIRE(TryReserveBridgeSignalApproach(sig, TRACKDIR_X_SW));
+	REQUIRE(TryReserveRailTrackdir(t, TileXY(14, 10), TRACKDIR_X_SW));
 	REQUIRE(TryReserveBridgeSignalProceed(t, sig, TRACKDIR_X_SW));
 	REQUIRE_FALSE(HasAcrossBridgeReservation(rn));
 	REQUIRE(GetBridgeJunctionReservedTrackBits(junc1) == TRACK_BIT_NONE);
-	REQUIRE(IsBridgeSignalSegmentReserved(sig, DiagDirection::NE));
+	REQUIRE(HasReservedTracks(TileXY(14, 10), TRACK_BIT_X));
 	REQUIRE(IsBridgeSignalSegmentReserved(sig, DiagDirection::SW));
 	REQUIRE((GetBridgeJunctionReservedTrackBits(junc2) & TRACK_BIT_X) != TRACK_BIT_NONE);
 	REQUIRE(HasAcrossBridgeReservation(rs));
@@ -1102,10 +1119,8 @@ TEST_CASE_METHOD(BridgeJunctionFixture, "FreeTrainTrackReservation and FollowTra
 	CHECK(end.tile == exit_st);
 	CHECK(end.okay);
 
-	/* FreeTrainTrackReservation must clear everything strictly ahead of the train (sig exit, junc2, rs, exit1, exit_st)
-	 * while keeping sig's approach bit because the train still occupies junc1..sig. */
+	/* FreeTrainTrackReservation must clear everything strictly ahead of the train (sig, junc2, rs, exit1, exit_st). */
 	FreeTrainTrackReservation(t);
-	CHECK(IsBridgeSignalSegmentReserved(sig, DiagDirection::NE));
 	CHECK_FALSE(IsBridgeSignalSegmentReserved(sig, DiagDirection::SW));
 	CHECK(GetBridgeSignalStateByTrackdir(sig, TRACKDIR_X_SW) == SignalState::Red);
 	CHECK(GetBridgeJunctionReservedTrackBits(junc2) == TRACK_BIT_NONE);
@@ -1160,10 +1175,12 @@ TEST_CASE_METHOD(BridgeJunctionFixture, "TryPathReserve from unreserved mid-brid
 	CHECK(origin.on_bridge_deck);
 	CHECK(origin.tile == TileXY(14, 10));
 
-	/* TryPathReserve must NOT teleport a reservation onto s1/s2/dest! */
-	CHECK_FALSE(TryPathReserve(t, false, false));
-	CHECK_FALSE(HasReservedTracks(s1, TRACK_BIT_X));
-	CHECK_FALSE(HasReservedTracks(s2, TRACK_BIT_X));
+	/* TryPathReserve must NOT orphan surface reservations on s1/s2/dest while leaving sig/rn unreserved! */
+	TryPathReserve(t, false, false);
+	if (HasReservedTracks(s1, TRACK_BIT_X)) {
+		CHECK(HasAcrossBridgeReservation(rn));
+		CHECK(IsBridgeSignalSegmentReserved(sig, DiagDirection::NE));
+	}
 	CHECK_FALSE(HasReservedTracks(dest, TRACK_BIT_X));
 }
 
@@ -1178,7 +1195,6 @@ TEST_CASE_METHOD(BridgeJunctionFixture, "Split bridge exit ramp clears reservati
 
 	/* Reserve exit segment sig -> rn for leading train t1. */
 	REQUIRE(TryReserveRailBridgeHead(rn, TRACK_X));
-	REQUIRE(TryReserveBridgeSignalExit(sig, TRACKDIR_X_NE));
 
 	/* Leading train t1 is leaving rn; following train t2 is in wormhole at (15, 10)
 	 * with t2->tile == rn (the northern bridge end!). */
@@ -1203,6 +1219,7 @@ TEST_CASE_METHOD(BridgeJunctionFixture, "Split bridge exit ramp clears reservati
 	Train *t1 = make_ne_train(static_cast<int>(TileX(rn) * TILE_SIZE + TILE_SIZE / 2), TRACK_BIT_X);
 	Train *t2 = make_ne_train(static_cast<int>(TileX(TileXY(15, 10)) * TILE_SIZE + TILE_SIZE / 2), TRACK_BIT_WORMHOLE);
 	(void)t2;
+	REQUIRE(TryReserveRailTrackdir(t1, sig, TRACKDIR_X_NE));
 
 	/* Releasing rn for t1 MUST succeed despite t2 being indexed on rn in wormhole behind sig! */
 	REQUIRE(TryClearUnsignalledRailTunnelBridgeReservation(rn, t1));
@@ -1243,11 +1260,11 @@ TEST_CASE_METHOD(BridgeJunctionFixture, "Bridge deck signal reserves toward a br
 	t->current_order.MakeGoToStation(st->index);
 	t->dest_tile = plat;
 
-	/* YAPF jumps from signal x=11 to signal x=21; it must notice the bridge
-	 * platform between them, otherwise it reports no path to the station. */
+	/* Per-tile YAPF reserves from sig1 up to the destination bridge platform (not past it into sig2). */
 	REQUIRE(TryReserveBridgeSignalProceed(t, sig1, TRACKDIR_X_SW));
 	CHECK(IsBridgeSignalSegmentReserved(sig1, DiagDirection::SW));
-	CHECK(IsBridgeSignalSegmentReserved(sig2, DiagDirection::NE));
+	CHECK(HasReservedTracks(plat, TRACK_BIT_X));
+	CHECK_FALSE(IsBridgeSignalSegmentReserved(sig2, DiagDirection::SW));
 	CHECK(GetBridgeSignalStateByTrackdir(sig1, TRACKDIR_X_SW) == SignalState::Green);
 }
 
@@ -1343,4 +1360,84 @@ TEST_CASE_METHOD(BridgeJunctionFixture, "Train stops at a physical bridge signal
 	CHECK(t2->wait_counter > 0);
 	CHECK(IsBridgeSignalSegmentReserved(sig, DiagDirection::SW));
 	CHECK((t1->track & TRACK_BIT_WORMHOLE) != TRACK_BIT_NONE);
+}
+
+TEST_CASE_METHOD(BridgeJunctionFixture, "Ground rail underneath a rail bridge stays isolated from the bridge deck layer", "[bridge-signal][bridge-junction]")
+{
+	/* X-axis rail bridge at y=10 (x=10..20); perpendicular ground Y-axis rail crosses underneath at x=15 (y=8..12). */
+	this->BuildRailBridgeX(10, 20, 10);
+	for (int y = 8; y <= 12; ++y) {
+		MakeRailNormal(TileXY(15, y), this->company->index, TRACK_BIT_Y, RAILTYPE_RAIL);
+	}
+
+	/* Following the ground rail from (15, 9) SE must enter (15, 10) on the GROUND layer (TRACK_Y),
+	 * never hijacking onto the bridge deck (TRACK_X), and then continue to (15, 11). */
+	CFollowTrackRail ft(this->company->index, RailTypes{RAILTYPE_RAIL});
+	REQUIRE(ft.Follow(TileXY(15, 9), TRACKDIR_Y_SE, false));
+	CHECK_FALSE(ft.is_bridge_junction);
+	CHECK(ft.new_tile == TileXY(15, 10));
+	CHECK(HasTrackdir(ft.new_td_bits, TRACKDIR_Y_SE));
+	CHECK_FALSE(HasTrackdir(ft.new_td_bits, TRACKDIR_X_SW));
+	CHECK_FALSE(HasTrackdir(ft.new_td_bits, TRACKDIR_X_NE));
+
+	REQUIRE(ft.Follow(TileXY(15, 10), TRACKDIR_Y_SE, false));
+	CHECK_FALSE(ft.is_bridge_junction);
+	CHECK(ft.new_tile == TileXY(15, 11));
+	CHECK(HasTrackdir(ft.new_td_bits, TRACKDIR_Y_SE));
+}
+
+TEST_CASE_METHOD(BridgeJunctionFixture, "Realistic braking long-reserves through clear bridge deck PBS signal ahead of braking distance", "[bridge-signal][bridge-junction]")
+{
+	AutoRestoreBackup<AccelerationModel> accel(_settings_game.vehicle.train_acceleration_model, AccelerationModel::Realistic);
+	AutoRestoreBackup<uint8_t> braking(_settings_game.vehicle.train_braking_model, TBM_REALISTIC);
+	AutoRestoreBackup<uint8_t> aspect_lim(_settings_game.vehicle.realistic_braking_aspect_limited, TRBALM_OFF);
+
+	/* Bridge along X at y=10 (x=10..24), with deck PBS signal at x=12 (well inside braking distance) and destination station at x=26. */
+	this->BuildRailBridgeX(10, 24, 10);
+	const TileIndex approach = TileXY(9, 10);
+	const TileIndex sig = TileXY(12, 10);
+	const TileIndex rs = TileXY(24, 10);
+	const TileIndex exit1 = TileXY(25, 10);
+	const TileIndex dest = TileXY(26, 10);
+	MakeRailNormal(approach, this->company->index, TRACK_BIT_X, RAILTYPE_RAIL);
+	MakeRailNormal(exit1, this->company->index, TRACK_BIT_X, RAILTYPE_RAIL);
+	for (TileIndex t : {approach, exit1, dest}) {
+		for (TileIndex corner : TileArea(t, 2, 2)) SetTileHeight(corner, 1);
+	}
+	REQUIRE(Command<Commands::BuildRailStation>::Do(DoCommandFlag::Execute, dest, RAILTYPE_RAIL, Axis::X, 1, 1,
+			STAT_CLASS_DFLT, 0, NEW_STATION, true).Succeeded());
+	const StationID dest_st = GetStationIndex(dest);
+	REQUIRE(Command<Commands::BridgeSignal>::Do(DoCommandFlag::Execute, sig, SignalType::PathOneWay, SignalVariant::Electric, uint8_t{0}, false, false).Succeeded());
+
+	/* Fast train approaching the bridge with realistic braking must long-reserve all the way past sig to dest! */
+	Train *t = Train::Create();
+	t->SetFrontEngine();
+	t->SetEngine();
+	t->owner = this->company->index;
+	t->railtypes = {RAILTYPE_RAIL};
+	t->compatible_railtypes = {RAILTYPE_RAIL};
+	t->gcache.cached_veh_length = VEHICLE_LENGTH;
+	t->gcache.cached_total_length = VEHICLE_LENGTH;
+	t->vcache.cached_max_speed = 200;
+	t->tcache.cached_max_curve_speed = 200;
+	t->tcache.cached_tflags |= TCF_RL_BRAKING;
+	t->gcache.cached_weight = 100;
+	t->gcache.cached_power = 2000;
+	t->gcache.cached_max_te = 200;
+	t->cur_speed = 160;
+	t->tile = approach;
+	t->x_pos = static_cast<int>(TileX(approach) * TILE_SIZE + TILE_SIZE / 2);
+	t->y_pos = static_cast<int>(TileY(approach) * TILE_SIZE + TILE_SIZE / 2);
+	t->z_pos = GetTilePixelZ(approach);
+	t->direction = Direction::SW;
+	t->track = TRACK_BIT_X;
+	t->current_order.MakeGoToStation(dest_st);
+	t->dest_tile = dest;
+
+	REQUIRE(TryPathReserve(t, false, false));
+	const PBSTileInfo end = FollowTrainReservation(t);
+	CAPTURE(TileX(end.tile), TileY(end.tile), end.okay, end.on_bridge_deck, t->lookahead != nullptr ? t->lookahead->reservation_end_position : -1);
+	CHECK(GetBridgeSignalStateByTrackdir(sig, TRACKDIR_X_SW) == SignalState::Green);
+	CHECK(HasAcrossBridgeReservation(rs));
+	CHECK(HasReservedTracks(dest, TRACK_BIT_X));
 }

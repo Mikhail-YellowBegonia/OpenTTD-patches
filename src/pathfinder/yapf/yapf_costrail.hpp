@@ -53,9 +53,9 @@ protected:
 		TILE(TileIndex tile, Trackdir td, bool bridge_junction = false)
 			: tile(tile),
 			  td(td),
-			  tile_type(bridge_junction ? TileType::TunnelBridge : GetTileType(tile)),
-			  rail_type((bridge_junction || (IsBridgeAbove(tile) && !IsBridgeTile(tile))) ? GetRailType(GetNorthernBridgeEnd(tile)) : GetTileRailTypeByTrack(tile, TrackdirToTrack(td))),
-			  on_bridge_junction(bridge_junction) { }
+			  tile_type((bridge_junction && IsBridgeDeckRailTile(tile)) ? TileType::TunnelBridge : GetTileType(tile)),
+			  rail_type((bridge_junction && IsBridgeDeckRailTile(tile)) ? GetRailType(GetNorthernBridgeEnd(tile)) : GetTileRailTypeByTrack(tile, TrackdirToTrack(td))),
+			  on_bridge_junction(bridge_junction && IsBridgeDeckRailTile(tile)) { }
 	};
 
 protected:
@@ -811,20 +811,29 @@ no_entry_cost: // jump here at the beginning if the node has no parent (it is th
 					n.segment->last_signal_td = cur.td;
 					if (TrackFollower::DoTrackMasking()) end_segment_reason.Set(EndSegmentReason::SafeTile);
 					if (end_segment_reason.Any()) break;
+				} else if (HasBridgeSignalOnTrackdir(cur.tile, ReverseTrackdir(cur.td))) {
+					/* Passing a two-way bridge PBS signal from the back side: match ground penalty. */
+					if (n.num_signals_passed < Yapf().PfGetSettings().rail_look_ahead_max_signals) {
+						segment_cost += Yapf().PfGetSettings().rail_pbs_signal_back_penalty;
+					}
 				}
 
 				const Station *bst = GetBridgePlatform(cur.tile);
-				if (bst != nullptr) segment_cost += Yapf().PfGetSettings().rail_station_penalty;
+				if (bst != nullptr && (!v->current_order.IsType(OT_GOTO_STATION) || v->current_order.GetDestination() != bst->index)) {
+					segment_cost += Yapf().PfGetSettings().rail_station_penalty;
+				}
 
-				/* Ground-equivalent reservation penalty against the virtual ledger. */
+				/* Ground-equivalent reservation & occupancy penalty against the virtual ledger. */
 				if (n.num_signals_passed < this->sig_look_ahead_costs.size() / 2 && IsPbsSignal(n.last_signal_type)) {
 					bool station_reserved = false;
 					if (bst != nullptr) {
+						const uint8_t bheight = GetBridgeHeight(GetNorthernBridgeEnd(cur.tile));
 						const TileIndexDiff step = TileOffsByDiagDir(TrackdirToExitdir(cur.td));
 						for (const TileIndexDiff dir : {step, -step}) {
 							for (TileIndex t = cur.tile; IsValidTile(t) && GetBridgePlatform(t) == bst; t += dir) {
-								if (GetBridgeDeckReservedTrackBits(t) != TRACK_BIT_NONE &&
-										GetBridgeDeckReservationOwner(t) != v->Primary()->index) {
+								if ((GetBridgeDeckReservedTrackBits(t) != TRACK_BIT_NONE &&
+										GetBridgeDeckReservationOwner(t) != v->Primary()->index) ||
+										(!v->current_order.IsType(OT_GOTO_COUPLE) && HasTrainOnBridgeTile(t, bheight, v))) {
 									station_reserved = true;
 									break;
 								}

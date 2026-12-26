@@ -146,8 +146,9 @@ struct CFollowTrackT {
 		this->old_tile = old_tile;
 		this->old_td = old_td;
 		this->err = ErrorCode::None;
-		this->from_bridge_deck = IsRailTT() && IsBridgeDeckRailTile(old_tile);
-		this->from_bridge_junction = !this->from_bridge_deck && IsRailTT() && on_bridge_junction && (HasBridgeJunction(old_tile) || HasBridgeSignal(old_tile));
+		const bool ground_rail_on_old = IsPlainRailTile(old_tile) || IsRailStationTile(old_tile) || IsRailDepotTile(old_tile);
+		this->from_bridge_deck = IsRailTT() && IsBridgeDeckRailTile(old_tile) && (on_bridge_junction || !ground_rail_on_old);
+		this->from_bridge_junction = false;
 		this->is_bridge_junction = false;
 		if constexpr (Ttr_type_ == TransportType::Rail) {
 			if (!this->from_bridge_junction && IsTileType(old_tile, TileType::Object) && this->veh != nullptr && this->veh->Primary()->lookahead &&
@@ -304,7 +305,7 @@ struct CFollowTrackT {
 			}
 		}
 
-		TrackBits reserved = GetReservedTrackbits(this->new_tile);
+		TrackBits reserved = this->is_bridge_junction ? GetBridgeDeckReservedTrackBits(this->new_tile) : GetReservedTrackbits(this->new_tile);
 		/* Mask already reserved trackdirs. */
 		this->new_td_bits &= ~TrackBitsToTrackdirBits(reserved);
 		/* Mask out all trackdirs that conflict with the reservation. */
@@ -328,30 +329,19 @@ protected:
 		this->is_bridge_junction = false;
 		this->tiles_skipped = 0;
 
-		/* Floating mid-bridge rail deck node exit (junction or physical signal). */
-		if (IsRailTT() && this->from_bridge_junction) {
-			if (const auto *s = GetBridgeSignalConst(this->old_tile); s != nullptr) {
-				if (DiagDirToAxis(this->exitdir) == s->axis) {
-					this->is_bridge = true;
-					this->new_tile = GetBridgeRailSegmentEnd(this->old_tile, this->exitdir);
-					this->is_bridge_junction = IsValidTile(this->new_tile) && (HasBridgeJunction(this->new_tile) || HasBridgeSignal(this->new_tile));
-					this->tiles_skipped = IsValidTile(this->new_tile) ? GetTunnelBridgeLength(this->new_tile, this->old_tile) : 0;
+		/* Bridge deck middle tile: step 1 tile at a time along the deck or across a valid crossover. */
+		if (IsRailTT() && this->from_bridge_deck) {
+			this->new_tile = TileAddByDiagDir(this->old_tile, this->exitdir);
+			if (!IsValidTile(this->new_tile)) return;
+			const Axis old_axis = GetBridgeAxis(this->old_tile);
+			if (IsBridgeDeckRailTile(this->new_tile)) {
+				if (DiagDirToAxis(this->exitdir) == old_axis || CanConnectBridgeJunctions(this->old_tile, this->exitdir, this->new_tile)) {
+					this->is_bridge_junction = true;
 				} else {
 					this->new_tile = INVALID_TILE;
 				}
-				return;
-			}
-			const auto *j = GetBridgeJunctionConst(this->old_tile);
-			if (j != nullptr && DiagDirToAxis(this->exitdir) == j->axis) {
-				this->is_bridge = true;
-				this->new_tile = GetBridgeRailSegmentEnd(this->old_tile, this->exitdir);
-				this->is_bridge_junction = IsValidTile(this->new_tile) && (HasBridgeJunction(this->new_tile) || HasBridgeSignal(this->new_tile));
-				this->tiles_skipped = IsValidTile(this->new_tile) ? GetTunnelBridgeLength(this->new_tile, this->old_tile) : 0;
-				return;
-			}
-			this->new_tile = TileAddByDiagDir(this->old_tile, this->exitdir);
-			if (CanConnectBridgeJunctions(this->old_tile, this->exitdir, this->new_tile)) {
-				this->is_bridge_junction = true;
+			} else if (IsRailBridgeHeadTile(this->new_tile) && GetTunnelBridgeDirection(this->new_tile) == ReverseDiagDir(this->exitdir)) {
+				this->is_bridge_junction = false;
 			} else {
 				this->new_tile = INVALID_TILE;
 			}
@@ -371,10 +361,11 @@ protected:
 					if (IsRailTT() && IsBridgeDeckRailTile(TileAddByDiagDir(this->old_tile, enterdir))) {
 						/* Bridge deck middle tiles are ordinary, individually stepped rail tiles. */
 						this->new_tile = TileAddByDiagDir(this->old_tile, enterdir);
+						this->is_bridge_junction = true;
 					} else {
 						this->new_tile = IsRailTT() ? GetBridgeRailSegmentEnd(this->old_tile, enterdir) : GetOtherBridgeEnd(this->old_tile);
+						this->is_bridge_junction = false;
 					}
-					this->is_bridge_junction = false;
 				}
 				this->tiles_skipped = (IsRailTT() && this->is_bridge && this->new_tile == TileAddByDiagDir(this->old_tile, enterdir)) ? 0 : GetTunnelBridgeLength(this->new_tile, this->old_tile);
 				return;
@@ -407,17 +398,9 @@ protected:
 			this->new_td_bits = TrackBitsToTrackdirBits(GetAirportTileTracks(this->new_tile));
 			return this->new_td_bits != TRACKDIR_BIT_NONE;
 		}
-		if (IsRailTT() && IsBridgeDeckRailTile(this->new_tile)) {
+		if (IsRailTT() && this->is_bridge_junction) {
 			this->new_td_bits = TrackBitsToTrackdirBits(GetBridgeDeckTrackBits(this->new_tile));
 			return this->new_td_bits != TRACKDIR_BIT_NONE;
-		}
-		if (IsRailTT() && this->is_bridge_junction) {
-			if (const auto *s = GetBridgeSignalConst(this->new_tile); s != nullptr) {
-				this->new_td_bits = TrackBitsToTrackdirBits(AxisToTrackBits(s->axis));
-				return (this->new_td_bits != TRACKDIR_BIT_NONE);
-			}
-			this->new_td_bits = TrackBitsToTrackdirBits(GetBridgeJunctionTrackBits(this->new_tile));
-			return (this->new_td_bits != TRACKDIR_BIT_NONE);
 		}
 		if (IsRailTT() && IsPlainRailTile(this->new_tile)) {
 			this->new_td_bits = TrackBitsToTrackdirBits(GetTrackBits(this->new_tile));
@@ -538,7 +521,7 @@ protected:
 				}
 			}
 
-		if (IsRailTT() && (this->is_bridge_junction || IsBridgeDeckRailTile(this->new_tile))) {
+		if (IsRailTT() && this->is_bridge_junction) {
 			const TileIndex ramp = GetNorthernBridgeEnd(this->new_tile);
 			if (!IsInfraTileUsageAllowed(::VehicleType::Train, this->veh_owner, ramp)) {
 				this->err = ErrorCode::NoWay;

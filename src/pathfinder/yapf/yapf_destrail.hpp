@@ -397,6 +397,13 @@ public:
 			if (IsBridgeAbove(tile) && !IsBridgeTile(tile) && !this->couple_station_dest) {
 				const Station *st = Station::GetIfValid(this->dest_station_id);
 				if (st != nullptr && st->platform_bridge != INVALID_TILE && GetBridgePlatform(tile) == st) {
+					const Train *v = Yapf().GetVehicle();
+					if (v->current_order.IsType(OT_GOTO_COUPLE)) {
+						const Train *tgt = Train::GetIfValid(v->Primary()->couple_target);
+						if (tgt == nullptr || !IsRailBridgeHeadTile(tgt->tile)) return false;
+						const TileIndex tgt_north = std::min(tgt->tile, GetOtherBridgeEnd(tgt->tile));
+						if (GetNorthernBridgeEnd(tile) != tgt_north) return false;
+					}
 					const DiagDirection bridge_dir = GetTunnelBridgeDirection(st->platform_bridge);
 					return TrackdirToExitdir(td) == bridge_dir || TrackdirToExitdir(td) == ReverseDiagDir(bridge_dir);
 				}
@@ -558,7 +565,7 @@ public:
 			return ResolveCoupleTargetStation(Yapf().GetVehicle(), tile, td, true, claim_cost, &this->dest_order, this->couple_target_filter);
 		}
 
-		if (IsTileType(tile, TileType::TunnelBridge)) {
+		if (IsTileType(tile, TileType::TunnelBridge) || GetBridgePlatform(tile) != nullptr) {
 			Train *target = ResolveCoupleTargetBridge(Yapf().GetVehicle(), tile, td, true, claim_cost, &this->dest_order, this->couple_target_filter);
 			if (target != nullptr) return target;
 		}
