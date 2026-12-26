@@ -691,7 +691,7 @@ protected:
 	}
 
 public:
-	bool CanExpandUnderground() const { return !_unfinished_portals.empty(); }
+	bool CanExpandUnderground() const { return HasAnyExtraplanarPortals(); }
 
 	/**
 	 * Called by YAPF to move from the given node to the next tile. For each
@@ -873,7 +873,7 @@ private:
 
 public:
 	/* Depot discovery is independent of the current order. */
-	bool CanExpandUnderground() const { return !_unfinished_portals.empty(); }
+	bool CanExpandUnderground() const { return HasAnyExtraplanarPortals(); }
 
 	/** @copydoc CYapfBaseT::PfFollowNodeFunc */
 	inline void PfFollowNode(Node &old_node)
@@ -1109,7 +1109,7 @@ public:
 	bool CanExpandUnderground()
 	{
 		const Train *v = Yapf().GetVehicle();
-		return !_unfinished_portals.empty() && (v->current_order.IsBaseStationOrder() || v->current_order.IsType(OT_GOTO_DEPOT) ||
+		return HasAnyExtraplanarPortals() && (v->current_order.IsBaseStationOrder() || v->current_order.IsType(OT_GOTO_DEPOT) ||
 				(v->current_order.IsType(OT_GOTO_COUPLE) && IsCoupleTargetBuried(v)));
 	}
 

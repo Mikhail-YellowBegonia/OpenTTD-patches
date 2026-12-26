@@ -15,6 +15,7 @@
 #include "signal_func.h"
 #include "tracerestrict.h"
 #include "train.h"
+#include "underground_detector.h"
 #include "underground_rail.h"
 
 #include "safeguards.h"
@@ -56,6 +57,105 @@ const TraceRestrictProgram *ExtraplanarProgramFacing(const ExtraplanarRouteStep 
 	const auto *rail = GetExtraplanarRailPieceExact(std::min(step.entry_level, step.exit_level), step.tile);
 	if (rail == nullptr || !HasBit(rail->signals, step.direction)) return nullptr;
 	return GetBuriedSignalProgram(*rail, TrackdirToTrack(step.direction));
+}
+
+ExtraplanarLegacySignal GetBuriedLegacySignal(const ExtraplanarRouteStep &step)
+{
+	if (!IsExtraplanarPortal(step)) return ExtraplanarLegacySignal::None;
+	const auto *rail = GetExtraplanarRailPieceExact(step.entry_level, step.tile);
+	if (rail == nullptr || !HasBit(rail->signals, step.direction)) return ExtraplanarLegacySignal::None;
+	const auto context = rail->legacy_signal;
+	if ((context == ExtraplanarLegacySignal::PbsOutlet || context == ExtraplanarLegacySignal::Bidirectional) && IsExtraplanarPortalExit(step)) {
+		return ExtraplanarLegacySignal::PbsOutlet;
+	}
+	if (context == ExtraplanarLegacySignal::EntranceEnd || context == ExtraplanarLegacySignal::Bidirectional) {
+		const auto dir = GetExtraplanarPortalInwardDir(step.tile);
+		if (IsValidDiagDirection(dir) && step.direction == DiagDirToDiagTrackdir(dir)) return ExtraplanarLegacySignal::EntranceEnd;
+	}
+	return ExtraplanarLegacySignal::None;
+}
+
+bool IsExtraplanarReservationDetector(const TraceRestrictProgram *program, const ExtraplanarRouteStep &entry)
+{
+	if (program == nullptr || program->actions_used_flags != TRPAUF_SLOT_ACQUIRE || GetBuriedLegacySignal(entry) != ExtraplanarLegacySignal::None) return false;
+	/* Release-on-reserve uses the same action flag. It must not release an
+	 * existing protection early as a side effect of an arrival announcement. */
+	for (const auto &item : TraceRestrictInstructionIterateWrapper(program->items)) {
+		const auto command = item.Instruction();
+		if (command.GetType() == TRIT_SLOT_GROUP || (command.GetType() == TRIT_SLOT &&
+				command.GetCombinedAuxCondOpField() != TRSCOF_ACQUIRE_TRY)) return false;
+	}
+	return true;
+}
+
+std::optional<uint16_t> ExtraplanarSignalSpeedTrack(const ExtraplanarRouteStep &step)
+{
+	const int level = std::min(step.entry_level, step.exit_level);
+	const auto *rail = FindExtraplanarRailPieceConst(level, step.tile);
+	if (rail == nullptr || !HasBit(rail->signals, step.direction)) return std::nullopt;
+	return GetExtraplanarSignalSpeedKey(level, TrackdirToTrack(step.direction));
+}
+
+std::map<VehicleID, UndergroundDetectorApproach> _underground_detector_approaches;
+
+void RecordBlockedDetectorApproach(const Train *train, const std::vector<ExtraplanarRouteStep> &route)
+{
+	if (route.empty()) return;
+	const auto &entry = route.front();
+	if (!IsExtraplanarReservationDetector(ExtraplanarProgramFacing(entry), entry)) return;
+	for (size_t i = 0; i < route.size(); ++i) {
+		const auto &piece = route[i];
+		if (i != 0 && ExtraplanarSignalStyle(piece)) break;
+		for (const auto &[owner, claim] : _underground_reservations.Claims()) {
+			if (owner == train->index) continue;
+			if (std::none_of(claim.route.begin() + claim.first, claim.route.begin() + claim.end, [&](const auto &other) {
+				return piece.direction == other.direction && piece.ConflictsWith(other);
+			})) continue;
+			_underground_detector_approaches[train->index] = {entry.tile, train->dest_tile, train->cur_real_order_index,
+					train->current_order.GetDestination().base(), static_cast<uint8_t>(train->current_order.GetType())};
+			return;
+		}
+	}
+}
+
+bool IsPredictedDetectorTarget(const Train *train, TraceRestrictSlotID slot)
+{
+	auto it = _underground_detector_approaches.find(train->index);
+	if (it == _underground_detector_approaches.end()) return false;
+	const auto &approach = it->second;
+	if (train->vehstatus.Any({VehState::Stopped, VehState::Crashed}) || train->dest_tile != approach.destination ||
+			train->cur_real_order_index != approach.order_index || train->current_order.GetType() != approach.order_type ||
+			train->current_order.GetDestination().base() != approach.order_destination) return false;
+	const auto portal = GetExtraplanarPortalInfo(approach.entry);
+	if (!portal.has_value()) return false;
+	const ExtraplanarRouteStep entry{approach.entry, DiagDirToDiagTrackdir(portal->inward_dir), portal->level, portal->level};
+	const auto *program = ExtraplanarProgramFacing(entry);
+	if (!IsExtraplanarReservationDetector(program, entry)) return false;
+	const auto *rail = GetExtraplanarRailPieceExact(portal->level, entry.tile);
+	if (rail == nullptr) return false;
+	TraceRestrictProgramInput input(entry.tile, entry.direction, &VehiclePosTraceRestrictPreviousSignalCallback, nullptr);
+	input.buried_signal_owner = static_cast<Owner>(rail->owner);
+	input.buried_signal_level = portal->level;
+	TraceRestrictWaitPrediction probe{slot};
+	TraceRestrictProgramResult ignored;
+	program->Execute(train, input, ignored, &probe);
+	return probe.matched;
+}
+
+/** A non-blocking slot detector announces a train when the incoming PBS path
+ * commits. Front and rear passage actions keep their own physical timing. */
+void AnnounceBuriedPortalReservation(const Train *train, const ExtraplanarRouteStep &entry)
+{
+	if (!IsExtraplanarPortal(entry) || IsExtraplanarPortalExit(entry)) return;
+	auto approach = _underground_detector_approaches.find(train->index);
+	if (approach != _underground_detector_approaches.end() && approach->second.entry == entry.tile) {
+		_underground_detector_approaches.erase(approach);
+	}
+	const auto *program = ExtraplanarProgramFacing(entry);
+	if (!IsExtraplanarReservationDetector(program, entry)) return;
+	const auto &announced = _underground_reservations.Claims().at(train->index).announced_entries;
+	if (std::ranges::find(announced, entry.tile) != announced.end()) return;
+	if (ReserveBuriedSignalProgram(train->index, entry)) _underground_reservations.MarkEntryAnnounced(train->index, entry.tile);
 }
 
 bool IsChainedExtraplanarPortalExit(const std::vector<ExtraplanarRouteStep> &route, size_t index)
