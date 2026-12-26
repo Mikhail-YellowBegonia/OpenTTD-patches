@@ -93,6 +93,23 @@ bool HasExtraplanarPortal(TileIndex tile)
 	return IsValidTile(tile) && _unfinished_portals.contains(tile);
 }
 
+bool HasAnyExtraplanarPortals()
+{
+	return !_unfinished_portals.empty();
+}
+
+DiagDirection GetExtraplanarPortalInwardDir(TileIndex tile)
+{
+	const auto info = GetExtraplanarPortalInfo(tile);
+	return info.has_value() ? info->inward_dir : DiagDirection::Invalid;
+}
+
+DiagDirection GetExtraplanarPortalOutwardDir(TileIndex tile)
+{
+	const auto info = GetExtraplanarPortalInfo(tile);
+	return info.has_value() ? info->outward_dir : DiagDirection::Invalid;
+}
+
 TileIndex FindExtraplanarPortalApproach(TileIndex from, Trackdir direction)
 {
 	if (_unfinished_portals.empty()) return INVALID_TILE;

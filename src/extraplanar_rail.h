@@ -110,6 +110,9 @@ bool HasExtraplanarRailPiece(int level, TileIndex tile);
 /* Unified portal boundary primitives. */
 std::optional<ExtraplanarPortalInfo> GetExtraplanarPortalInfo(TileIndex tile);
 bool HasExtraplanarPortal(TileIndex tile);
+bool HasAnyExtraplanarPortals();
+DiagDirection GetExtraplanarPortalInwardDir(TileIndex tile);
+DiagDirection GetExtraplanarPortalOutwardDir(TileIndex tile);
 TileIndex FindExtraplanarPortalApproach(TileIndex from, Trackdir direction);
 std::optional<ExtraplanarRouteStep> GetExtraplanarPortalStep(TileIndex tile);
 std::optional<ExtraplanarRouteStep> GetExtraplanarRailStep(const ExtraplanarRailPiece &rail, int level, Trackdir direction);
